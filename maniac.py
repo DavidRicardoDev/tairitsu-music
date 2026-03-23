@@ -41,29 +41,20 @@ yt_dlp_options = {
     "default_search": "auto",
     "extractor_args": {
         "youtube": {
-            "player_client": "default"
+            "player_client": ["ios_music", "android_music", "default"]
         }
     }
 }
 
 ytdl = yt_dlp.YoutubeDL(yt_dlp_options)
 
-ffmpeg_options = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+ffmpeg_base_options = {
     "options": "-vn"
 }
 
 # ======================================================================
 # UTILIDADES
 # ======================================================================
-def get_audio_format(info):
-    """Devuelve una URL de AUDIO válida."""
-    formats = info.get("formats", [])
-    for f in formats:
-        if f.get("acodec") != "none" and f.get("url"):
-            return f["url"]
-    return None
-
 def limpiar_url_youtube(url):
     parsed = urllib.parse.urlparse(url)
     query = urllib.parse.parse_qs(parsed.query)
@@ -85,9 +76,35 @@ async def play_next_song(guild_id):
         next_song = song_queues[guild_id].pop(0)
         voice_client = voice_clients[guild_id]
 
-        player = discord.FFmpegPCMAudio(next_song["url"], **ffmpeg_options)
+        def download_song():
+            dl_opts = yt_dlp_options.copy()
+            dl_opts["outtmpl"] = f"temp_{guild_id}.%(ext)s"
+            # Limpiar descargas anteriores del servidor
+            for f in os.listdir("."):
+                if f.startswith(f"temp_{guild_id}."):
+                    try:
+                        os.remove(f)
+                    except Exception:
+                        pass
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                info = ydl.extract_info(next_song["webpage_url"], download=True)
+                return ydl.prepare_filename(info)
+
+        # Descargamos la canción a un archivo temporal (evita todos los errores 403 de streaming)
+        filename = await asyncio.to_thread(download_song)
+        song_ffmpeg_options = ffmpeg_base_options.copy()
+
+        # Open a file to capture ffmpeg logs
+        stderr_file = open('ffmpeg_error.log', 'w')
+        player = discord.FFmpegPCMAudio(filename, executable="./ffmpeg.exe", stderr=stderr_file, **song_ffmpeg_options)
 
         def after_playing(err):
+            stderr_file.close()
+            try:
+                os.remove(filename)  # Borramos la canción terminada
+            except Exception as e:
+                print(f"No se pudo borrar {filename}: {e}")
+                
             fut = asyncio.run_coroutine_threadsafe(play_next_song(guild_id), bot.loop)
             try:
                 fut.result()
@@ -175,14 +192,9 @@ async def play(interaction: discord.Interaction, url: str):
                 if not entry:
                     continue
 
-                audio_url = get_audio_format(entry)
-                if not audio_url:
-                    continue
-
                 song_queues[guild_id].append({
-                    "url": audio_url,
-                    "title": entry.get("title", "Sin título"),
                     "webpage_url": entry.get("webpage_url", url),
+                    "title": entry.get("title", "Sin título"),
                     "thumbnail": entry.get("thumbnail"),
                     "duration": format_duration(entry.get("duration")),
                     "channel_id": interaction.channel.id,
@@ -199,15 +211,9 @@ async def play(interaction: discord.Interaction, url: str):
             return
 
         # Single song support
-        audio_url = get_audio_format(data)
-        if not audio_url:
-            embed = discord.Embed(title="❌ Error", description="No se pudo obtener el audio (formato no compatible).", color=COLOR_ERROR)
-            return await interaction.followup.send(embed=embed)
-
         song_info = {
-            "url": audio_url,
-            "title": data.get("title", "Sin título"),
             "webpage_url": data.get("webpage_url", url),
+            "title": data.get("title", "Sin título"),
             "thumbnail": data.get("thumbnail"),
             "duration": format_duration(data.get("duration")),
             "channel_id": interaction.channel.id,
