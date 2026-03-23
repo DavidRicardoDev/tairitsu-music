@@ -5,7 +5,10 @@ import yt_dlp
 from discord.ext import commands
 from discord import app_commands
 from dotenv import load_dotenv
+from dotenv import load_dotenv
+import urllib.request
 import urllib.parse
+import re
 from datetime import timedelta
 
 load_dotenv()
@@ -56,12 +59,40 @@ ffmpeg_base_options = {
 # UTILIDADES
 # ======================================================================
 def limpiar_url_youtube(url):
-    parsed = urllib.parse.urlparse(url)
-    query = urllib.parse.parse_qs(parsed.query)
-    vid = query.get("v", [None])[0]
-    if vid:
-        return f"https://www.youtube.com/watch?v={vid}"
+    try:
+        parsed = urllib.parse.urlparse(url)
+        query = urllib.parse.parse_qs(parsed.query)
+        vid = query.get("v", [None])[0]
+        if vid:
+            return f"https://www.youtube.com/watch?v={vid}"
+    except Exception:
+        pass
     return url
+
+def parse_spotify_url(url):
+    """Extrae metadatos de Spotify escaneando la página web pública."""
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+        html = urllib.request.urlopen(req).read().decode('utf-8')
+        title_match = re.search(r'<meta property="og:title" content="(.*?)"', html)
+        if title_match:
+            title = title_match.group(1).replace('&#39;', "'").replace('&amp;', '&')
+            title = re.sub(r' - song and lyrics by .*? \| Spotify', '', title)
+            title = re.sub(r' - song by .*? \| Spotify', '', title)
+            title = title.replace(' | Spotify', '')
+            
+            if "/track/" in url:
+                desc_match = re.search(r'<meta property="og:description" content="(.*?)"', html)
+                if desc_match:
+                    desc = desc_match.group(1).replace('&#39;', "'").replace('&amp;', '&')
+                    artist = desc.split(' · ')[0]
+                    return f"{title} {artist}"
+                return title
+            elif "/playlist/" in url or "/album/" in url:
+                return f"{title} playlist"
+    except Exception as e:
+        print("Error escaneando Spotify:", e)
+    return None
 
 def format_duration(seconds):
     if not seconds:
@@ -178,14 +209,39 @@ async def play(interaction: discord.Interaction, url: str):
         if guild_id not in voice_clients or not voice_clients[guild_id].is_connected():
             voice_clients[guild_id] = await user.voice.channel.connect()
 
-        url = limpiar_url_youtube(url)
+        # 1. Detección de Plataforma y Limpieza
+        is_search = False
+        is_spotify = "open.spotify.com" in url
+
+        if is_spotify:
+            spotify_query = await asyncio.to_thread(parse_spotify_url, url)
+            if not spotify_query:
+                embed = discord.Embed(title="❌ Error", description="No pude leer la pista de Spotify. Asegúrate de que sea pública.", color=COLOR_ERROR)
+                return await interaction.followup.send(embed=embed)
+            url = f"ytsearch:{spotify_query}"
+            is_search = True
+
+        elif not url.startswith("http"):
+            # Si el usuario escribió texto plano ("Never gonna give you up")
+            url = f"ytsearch:{url}"
+            is_search = True
+            
+        else:
+            url = limpiar_url_youtube(url)
+
+        # 2. Extracción de Información
         data = await asyncio.to_thread(ytdl.extract_info, url, download=False)
 
         if not data:
             embed = discord.Embed(title="❌ Error", description="No se pudo extraer información del enlace proporcionado.", color=COLOR_ERROR)
             return await interaction.followup.send(embed=embed)
 
-        # Playlist support
+        # 3. Procesamiento
+        # Si es una búsqueda de YT-DLP, nos devolverá una 'playlist' con 1 archivo. Lo extraemos para tratarlo como canción única.
+        if "entries" in data and is_search and data["entries"]:
+            data = data["entries"][0]
+
+        # Playlist support (Si NO era una búsqueda, sino un link genuino de playlist de YT)
         if "entries" in data:
             count = 0
             for entry in data["entries"]:
@@ -193,7 +249,7 @@ async def play(interaction: discord.Interaction, url: str):
                     continue
 
                 song_queues[guild_id].append({
-                    "webpage_url": entry.get("webpage_url", url),
+                    "webpage_url": entry.get("webpage_url", entry.get("url")),
                     "title": entry.get("title", "Sin título"),
                     "thumbnail": entry.get("thumbnail"),
                     "duration": format_duration(entry.get("duration")),
@@ -212,7 +268,7 @@ async def play(interaction: discord.Interaction, url: str):
 
         # Single song support
         song_info = {
-            "webpage_url": data.get("webpage_url", url),
+            "webpage_url": data.get("webpage_url", data.get("url")),
             "title": data.get("title", "Sin título"),
             "thumbnail": data.get("thumbnail"),
             "duration": format_duration(data.get("duration")),
@@ -222,7 +278,13 @@ async def play(interaction: discord.Interaction, url: str):
         
         song_queues[guild_id].append(song_info)
 
-        embed = discord.Embed(title="🎵 Añadido al Queue", description=f"[{song_info['title']}]({song_info['webpage_url']})", color=COLOR_MAIN)
+        if is_spotify:
+            embed = discord.Embed(title="🎵 Spotify (Extraído a YouTube)", description=f"[{song_info['title']}]({song_info['webpage_url']})", color=discord.Color.from_str("#1DB954"))
+        elif is_search:
+            embed = discord.Embed(title="🔍 Resultado de Búsqueda", description=f"[{song_info['title']}]({song_info['webpage_url']})", color=COLOR_MAIN)
+        else:
+            embed = discord.Embed(title="🎵 Añadido al Queue", description=f"[{song_info['title']}]({song_info['webpage_url']})", color=COLOR_MAIN)
+            
         embed.add_field(name="Duración", value=song_info['duration'], inline=True)
         embed.add_field(name="Posición en Cola", value=f"#{len(song_queues[guild_id])}", inline=True)
         if song_info['thumbnail']:
