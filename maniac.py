@@ -6,6 +6,7 @@ from discord.ext import commands
 from discord import app_commands
 from dotenv import load_dotenv
 import urllib.parse
+from datetime import timedelta
 
 load_dotenv()
 TOKEN = os.getenv('discord_token')
@@ -19,9 +20,15 @@ voice_clients = {}
 song_queues = {}
 
 # ======================================================================
-# YT-DLP CONFIG 2025 (REQUIERE ESTO PARA QUE FUNCIONE YOUTUBE HOY DÍA)
+# CONFIGURACIÓN VISUAL
 # ======================================================================
+COLOR_MAIN = discord.Color.from_str("#4A90E2")
+COLOR_ERROR = discord.Color.from_str("#E74C3C")
+COLOR_SUCCESS = discord.Color.from_str("#2ECC71")
 
+# ======================================================================
+# YT-DLP CONFIG 2025
+# ======================================================================
 yt_dlp_options = {
     "format": "bestaudio/best",
     "quiet": True,
@@ -34,7 +41,7 @@ yt_dlp_options = {
     "default_search": "auto",
     "extractor_args": {
         "youtube": {
-            "player_client": "default"   # <--- lo más importante
+            "player_client": "default"
         }
     }
 }
@@ -46,9 +53,8 @@ ffmpeg_options = {
     "options": "-vn"
 }
 
-
 # ======================================================================
-# EXTRAE SOLO FORMATOS DE AUDIO 100% COMPATIBLES
+# UTILIDADES
 # ======================================================================
 def get_audio_format(info):
     """Devuelve una URL de AUDIO válida."""
@@ -58,10 +64,6 @@ def get_audio_format(info):
             return f["url"]
     return None
 
-
-# ======================================================================
-# LIMPIAR URL (opcional)
-# ======================================================================
 def limpiar_url_youtube(url):
     parsed = urllib.parse.urlparse(url)
     query = urllib.parse.parse_qs(parsed.query)
@@ -70,13 +72,16 @@ def limpiar_url_youtube(url):
         return f"https://www.youtube.com/watch?v={vid}"
     return url
 
+def format_duration(seconds):
+    if not seconds:
+        return "Desconocida"
+    return str(timedelta(seconds=int(seconds)))
 
 # ======================================================================
 # REPRODUCIR LA SIGUIENTE CANCION
 # ======================================================================
 async def play_next_song(guild_id):
     if guild_id in song_queues and song_queues[guild_id]:
-
         next_song = song_queues[guild_id].pop(0)
         voice_client = voice_clients[guild_id]
 
@@ -93,11 +98,23 @@ async def play_next_song(guild_id):
 
         channel = bot.get_channel(next_song["channel_id"])
         if channel:
-            await channel.send(f"🎵 Reproduciendo: **{next_song['title']}**")
-
+            embed = discord.Embed(
+                title="🎶 Reproduciendo Ahora",
+                description=f"[{next_song['title']}]({next_song['webpage_url']})",
+                color=COLOR_SUCCESS
+            )
+            embed.add_field(name="Duración", value=next_song['duration'], inline=True)
+            embed.add_field(name="Pedido por", value=next_song['requester'], inline=True)
+            if next_song['thumbnail']:
+                embed.set_thumbnail(url=next_song['thumbnail'])
+            
+            await channel.send(embed=embed)
+    else:
+        # El queue está vacío pero el bot sigue conectado. No hacemos nada (se desconectará con /leave)
+        pass
 
 # ======================================================================
-# READY
+# EVENTOS
 # ======================================================================
 @bot.event
 async def on_ready():
@@ -107,48 +124,51 @@ async def on_ready():
 
 @bot.event
 async def on_message(message):
-    # Evitar que el bot responda a sí mismo
     if message.author.bot:
         return
 
-    # ID del bot
     bot_id = bot.user.id
-
-    # Verifica que el mensaje tenga SOLO la mención al bot
     if message.content.strip() == f"<@{bot_id}>" or message.content.strip() == f"<@!{bot_id}>":
-        await message.channel.send("Soy Tairitsu, la reina del abismo y esposa de Hikari, si quieres escuchar musica conmigo pon /help 🩵")
+        embed = discord.Embed(
+            title="¡Hola! 🩵",
+            description="Soy **Tairitsu**, la reina del abismo y esposa de Hikari.\nSi quieres escuchar música conmigo, usa el comando `/help`.",
+            color=COLOR_MAIN
+        )
+        embed.set_footer(text="Desarrollado para sumergirnos en la melodía.")
+        await message.channel.send(embed=embed)
         return
 
-    # Permite que los comandos sigan funcionando
     await bot.process_commands(message)
 
-
 # ======================================================================
-# /play
+# COMANDOS (SLASH COMMANDS)
 # ======================================================================
-@bot.tree.command(name="play", description="Reproduce una canción desde YouTube.")
+@bot.tree.command(name="play", description="Reproduce una canción o playlist desde YouTube.")
+@app_commands.describe(url="Enlace de YouTube de la canción o lista de reproducción")
 async def play(interaction: discord.Interaction, url: str):
     await interaction.response.defer()
     guild_id = interaction.guild.id
+    user = interaction.user
 
-    if not interaction.user.voice:
-        return await interaction.followup.send("⚠️ Debes estar en un canal de voz.", ephemeral=True)
+    if not user.voice:
+        embed = discord.Embed(title="⚠️ Error", description="Debes estar en un canal de voz para reproducir música.", color=COLOR_ERROR)
+        return await interaction.followup.send(embed=embed, ephemeral=True)
 
     if guild_id not in song_queues:
         song_queues[guild_id] = []
 
     try:
-        # Conectar si no está conectado
         if guild_id not in voice_clients or not voice_clients[guild_id].is_connected():
-            voice_clients[guild_id] = await interaction.user.voice.channel.connect()
+            voice_clients[guild_id] = await user.voice.channel.connect()
 
-        # Limpiar URL
         url = limpiar_url_youtube(url)
-
-        # Obtener info
         data = await asyncio.to_thread(ytdl.extract_info, url, download=False)
 
-        # Playlist
+        if not data:
+            embed = discord.Embed(title="❌ Error", description="No se pudo extraer información del enlace proporcionado.", color=COLOR_ERROR)
+            return await interaction.followup.send(embed=embed)
+
+        # Playlist support
         if "entries" in data:
             count = 0
             for entry in data["entries"]:
@@ -162,70 +182,97 @@ async def play(interaction: discord.Interaction, url: str):
                 song_queues[guild_id].append({
                     "url": audio_url,
                     "title": entry.get("title", "Sin título"),
+                    "webpage_url": entry.get("webpage_url", url),
+                    "thumbnail": entry.get("thumbnail"),
+                    "duration": format_duration(entry.get("duration")),
                     "channel_id": interaction.channel.id,
+                    "requester": user.display_name
                 })
                 count += 1
 
-            return await interaction.followup.send(f"📜 Añadidas **{count}** canciones de la playlist.")
+            embed = discord.Embed(title="📜 Playlist Añadida", description=f"Se añadieron **{count}** canciones al queue de manera exitosa.", color=COLOR_MAIN)
+            embed.set_thumbnail(url=data.get("thumbnail") if "thumbnail" in data else discord.Embed.Empty)
+            await interaction.followup.send(embed=embed)
 
-        # Canción individual
+            if not voice_clients[guild_id].is_playing():
+                await play_next_song(guild_id)
+            return
+
+        # Single song support
         audio_url = get_audio_format(data)
         if not audio_url:
-            return await interaction.followup.send("❌ No se pudo obtener el audio (formato no compatible).")
+            embed = discord.Embed(title="❌ Error", description="No se pudo obtener el audio (formato no compatible).", color=COLOR_ERROR)
+            return await interaction.followup.send(embed=embed)
 
-        song_queues[guild_id].append({
+        song_info = {
             "url": audio_url,
-            "title": data["title"],
+            "title": data.get("title", "Sin título"),
+            "webpage_url": data.get("webpage_url", url),
+            "thumbnail": data.get("thumbnail"),
+            "duration": format_duration(data.get("duration")),
             "channel_id": interaction.channel.id,
-        })
+            "requester": user.display_name
+        }
+        
+        song_queues[guild_id].append(song_info)
 
-        await interaction.followup.send(f"🎶 Añadido al queue: **{data['title']}**")
+        embed = discord.Embed(title="🎵 Añadido al Queue", description=f"[{song_info['title']}]({song_info['webpage_url']})", color=COLOR_MAIN)
+        embed.add_field(name="Duración", value=song_info['duration'], inline=True)
+        embed.add_field(name="Posición en Cola", value=f"#{len(song_queues[guild_id])}", inline=True)
+        if song_info['thumbnail']:
+            embed.set_thumbnail(url=song_info['thumbnail'])
+            
+        await interaction.followup.send(embed=embed)
 
-        # Si no está reproduciendo nada
         if not voice_clients[guild_id].is_playing():
             await play_next_song(guild_id)
 
     except Exception as e:
         print("ERROR PLAY:", e)
-        return await interaction.followup.send(f"❌ Error: {e}")
+        embed = discord.Embed(title="❌ Error Inesperado", description=f"Ocurrió un error al procesar la solicitud:\n```{str(e)[:500]}```", color=COLOR_ERROR)
+        return await interaction.followup.send(embed=embed)
 
 
-# ======================================================================
-# /queue
-# ======================================================================
-@bot.tree.command(name="queue", description="Muestra la lista de reproducción.")
+@bot.tree.command(name="queue", description="Muestra la lista de reproducción actual.")
 async def queue(interaction: discord.Interaction):
     await interaction.response.defer()
     guild_id = interaction.guild.id
 
     if guild_id in song_queues and song_queues[guild_id]:
-        embed = discord.Embed(title="🎶 Queue Actual", color=discord.Color.blue())
-        for i, song in enumerate(song_queues[guild_id], start=1):
-            embed.add_field(name=f"{i}.", value=song["title"], inline=False)
+        embed = discord.Embed(title="📜 Queue de Reproducción", color=COLOR_MAIN)
+        
+        # Limit to 10 songs to avoid giant embeds
+        songs_to_show = song_queues[guild_id][:10]
+        
+        description = ""
+        for i, song in enumerate(songs_to_show, start=1):
+            description += f"**{i}.** [{song['title']}]({song['webpage_url']}) `[{song['duration']}]`\n"
+
+        if len(song_queues[guild_id]) > 10:
+            description += f"\n*... y {len(song_queues[guild_id]) - 10} canciones más.*"
+
+        embed.description = description
         return await interaction.followup.send(embed=embed)
 
-    await interaction.followup.send("El queue está vacío.")
+    embed = discord.Embed(title="📜 Queue de Reproducción", description="El queue está vacío actualmente.", color=COLOR_MAIN)
+    await interaction.followup.send(embed=embed)
 
 
-# ======================================================================
-# /skip
-# ======================================================================
-@bot.tree.command(name="skip", description="Salta la canción actual.")
+@bot.tree.command(name="skip", description="Salta la canción que se está reproduciendo actualmente.")
 async def skip(interaction: discord.Interaction):
     await interaction.response.defer()
     guild_id = interaction.guild.id
 
     if guild_id in voice_clients and voice_clients[guild_id].is_playing():
         voice_clients[guild_id].stop()
-        return await interaction.followup.send("⏩ Canción saltada.")
+        embed = discord.Embed(title="⏩ Canción Saltada", description="Pasando a la siguiente canción en la cola...", color=COLOR_SUCCESS)
+        return await interaction.followup.send(embed=embed)
 
-    await interaction.followup.send("⚠️ No hay nada reproduciéndose.")
+    embed = discord.Embed(title="⚠️ Error", description="No hay nada reproduciéndose en este momento.", color=COLOR_ERROR)
+    await interaction.followup.send(embed=embed)
 
 
-# ======================================================================
-# /leave
-# ======================================================================
-@bot.tree.command(name="leave", description="Desconecta al bot del canal de voz.")
+@bot.tree.command(name="leave", description="Desconecta al bot del canal de voz y limpia la cola.")
 async def leave(interaction: discord.Interaction):
     await interaction.response.defer()
     guild_id = interaction.guild.id
@@ -236,58 +283,37 @@ async def leave(interaction: discord.Interaction):
         try:
             if vc.is_playing():
                 vc.stop()
-            vc.cleanup()  # limpiar ffmpeg
+            vc.cleanup()
             await vc.disconnect(force=True)
         except Exception as e:
             print("Error al desconectar:", e)
 
-        # borrar los registros internos
         voice_clients.pop(guild_id, None)
         song_queues.pop(guild_id, None)
 
-        return await interaction.followup.send("👋 El bot se ha desconectado correctamente.")
+        embed = discord.Embed(title="👋 Desconectado", description="Me he desconectado y la cola ha sido limpiada. ¡Hasta luego!", color=COLOR_MAIN)
+        return await interaction.followup.send(embed=embed)
 
-    return await interaction.followup.send("⚠️ No estoy conectado a ningún canal.")
+    embed = discord.Embed(title="⚠️ Error", description="No estoy conectado a ningún canal en este servidor.", color=COLOR_ERROR)
+    return await interaction.followup.send(embed=embed)
 
 
-# ======================================================================
-# /help
-# ======================================================================
-@bot.tree.command(name="help", description="Lista de comandos.")
+@bot.tree.command(name="help", description="Lista de comandos disponibles.")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="🎧 Comandos del Bot de Música",
-        description="Estos son los comandos disponibles:",
-        color=discord.Color.from_str("#09005C")
+        title="🎧 Tairitsu Music | Ayuda",
+        description="Aquí tienes la lista de comandos disponibles para controlar la música:",
+        color=COLOR_MAIN
     )
 
-    embed.add_field(
-        name="🎵 /play <URL>",
-        value="Reproduce música desde un enlace de YouTube.",
-        inline=False
-    )
-    embed.add_field(
-        name="📜 /queue",
-        value="Muestra todas las canciones agregadas.",
-        inline=False
-    )
-    embed.add_field(
-        name="⏭️ /skip",
-        value="Salta a la siguiente canción del queue.",
-        inline=False
-    )
-    embed.add_field(
-        name="🚪 /leave",
-        value="Desconecta al bot del canal de voz.",
-        inline=False
-    )
+    embed.add_field(name="🎵 `/play <URL>`", value="Reproduce música desde un enlace de YouTube (soporta playlists completas).", inline=False)
+    embed.add_field(name="📜 `/queue`", value="Muestra todas las canciones agregadas a la cola de reproducción.", inline=False)
+    embed.add_field(name="⏭️ `/skip`", value="Salta a la siguiente canción de la cola.", inline=False)
+    embed.add_field(name="🚪 `/leave`", value="Desconecta al bot del canal de voz y borra el progreso.", inline=False)
 
-    embed.set_footer(text="Mensaje de ShyLuns: Solo acepta links de YouTube. "
-                          "No acepta links de playlist, debe ser su URL original. "
-                          "El bot solo funciona cuando mi PC está encendida.")
+    embed.set_footer(text="Aviso por ShyLuns: El bot solo funciona mientras el servidor host siga vivo. ¡Soporta listas de reproducción!")
 
     await interaction.response.send_message(embed=embed)
 
-
-
-bot.run(TOKEN)
+if __name__ == "__main__":
+    bot.run(TOKEN)
